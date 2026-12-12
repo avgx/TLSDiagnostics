@@ -9,22 +9,46 @@ public enum TLSProbe {
     }
     
     public enum Error: LocalizedError {
-        case notHTTPS
+        case unsupportedScheme
         case noCertificates(host: String)
         case handshakeFailed(underlyingError: Swift.Error)
         
         public var errorDescription: String? {
             switch self {
-            case .notHTTPS:
-                "Certificate preview is only available for https URLs."
+            case .unsupportedScheme:
+                "Certificate preview is only available for https and rtsps URLs."
             case .noCertificates(let host):
                 "No server certificate chain was captured for \(host)."
-            case .handshakeFailed(underlyingError: let underlyingError):
-                "TLS handshake failed: \(underlyingError.localizedDescription)"
+            case .handshakeFailed(underlyingError: let error):
+                "TLS handshake failed: \(error.localizedDescription)"
             }
         }
     }
 
+    private static func probeURL(for url: URL) throws -> URL {
+        guard let scheme = url.scheme?.lowercased() else {
+            throw Error.unsupportedScheme
+        }
+
+        switch scheme {
+        case "https":
+            return url
+        case "rtsps":
+            guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+                throw Error.unsupportedScheme
+            }
+            if components.port == nil {
+                components.port = 322
+            }
+            components.scheme = "https"
+            guard let probeURL = components.url else {
+                throw Error.unsupportedScheme
+            }
+            return probeURL
+        default:
+            throw Error.unsupportedScheme
+        }
+    }
     
     public static func inspect(
         for url: URL,
@@ -32,10 +56,7 @@ public enum TLSProbe {
         redirectPolicy: RedirectPolicy = .follow
     ) async throws -> Result {
 
-        guard url.scheme?.lowercased() == "https" else {
-            throw Error.notHTTPS
-        }
-
+        let probeURL = try probeURL(for: url)
         let (session, delegate) = ProbeNetworkSession.makeSession(policy: policy)
 
         defer {
@@ -44,14 +65,14 @@ public enum TLSProbe {
 
         let requestError: Swift.Error?
         do {
-            _ = try await session.data(from: url)
+            _ = try await session.data(from: probeURL)
             requestError = nil
         } catch {
             try? await Task.sleep(nanoseconds: 100_000_000) // 100ms
             
             if delegate.evaluator.certificateChainsByHost.keys.isEmpty {
                 do {
-                    _ = try await session.data(from: url)
+                    _ = try await session.data(from: probeURL)
                     requestError = nil
                 } catch {
                     requestError = error
